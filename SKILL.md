@@ -1,6 +1,6 @@
 ---
 name: webxr-dev
-description: WebXR/VR development guide for Three.js on Meta Quest — camera rig, controllers, teleport, postprocessing limitations, and hard-won pitfalls from shipping VR
+description: WebXR/VR development guide for Three.js and React Three Fiber (@react-three/xr) on Meta Quest — session setup, camera rig, controllers, teleport, VR UI panels, passthrough, postprocessing limits, performance budget, on-device debugging, and pitfalls from shipping VR. Use when adding VR/AR to a Three.js or R3F app, or debugging WebXR rendering, input or performance.
 ---
 
 # WebXR Development Guide
@@ -49,6 +49,11 @@ Start with immersive-vr. Only switch to immersive-ar when you have:
 
 ## Session Setup
 
+### Requirements
+- **Secure context:** WebXR only runs over HTTPS or on `localhost`. A LAN URL like `http://192.168.1.20:5173` will not offer VR.
+- **User gesture:** `requestSession()` must be called from a click or tap handler. `VRButton` / `XRButton` from `three/addons/webxr/` do this for you.
+- **Render loop:** use `renderer.setAnimationLoop(fn)`, never `requestAnimationFrame`. The XR session drives its own frame timing; a `requestAnimationFrame` loop stops rendering to the headset.
+
 ### Minimal Working Setup
 ```typescript
 const xr = navigator.xr;
@@ -61,49 +66,43 @@ const sessionInit: XRSessionInit = {
     'bounded-floor',    // Room-scale boundary
     'hand-tracking',    // Quest hand tracking
     'layers',           // XRProjectionLayer + composition layers
-    'hit-test',         // Ray-vs-real-world hit testing (AR)
   ],
 };
 
 const session = await xr.requestSession("immersive-vr", sessionInit);
 renderer.xr.setReferenceSpaceType("local-floor");
 renderer.xr.setSession(session);
+renderer.setAnimationLoop(render);
 ```
 
 ### Valid Feature Descriptors
-Only these strings are recognized in `optionalFeatures` / `requiredFeatures`:
-`anchors`, `bounded-floor`, `depth-sensing`, `dom-overlay`, `hand-tracking`, `hit-test`, `layers`, `light-estimation`, `local`, `local-floor`, `secondary-views`, `unbounded`, `viewer`.
+Common strings recognized in `optionalFeatures` / `requiredFeatures`:
+`anchors`, `bounded-floor`, `depth-sensing`, `dom-overlay`, `hand-tracking`, `hit-test`, `layers`, `light-estimation`, `local`, `local-floor`, `mesh-detection`, `plane-detection`, `unbounded`, `viewer`.
 
-Unrecognized strings are silently ignored — they won't cause an error but they won't do anything either.
+Unknown optional features are ignored silently: no error, no effect. An unknown *required* feature makes `requestSession()` reject.
 
-### Native Framebuffer Resolution (Anti-Pixelation)
-**Critical:** The default WebXR framebuffer is low-resolution. You MUST create an `XRWebGLLayer` with native scale factor to avoid pixelated rendering:
+### Framebuffer Resolution and Foveation
+Three.js creates the XR base layer itself inside `renderer.xr.setSession()`: an `XRProjectionLayer` when `layers` is supported, otherwise an `XRWebGLLayer`. **Do not create your own `XRWebGLLayer` and call `updateRenderState({ baseLayer })`** — `setSession()` replaces it.
+
+Set resolution and foveation on the renderer **before** `setSession()`:
 ```typescript
-const onSessionStarted = (session: XRSession) => {
-  session.addEventListener("end", onSessionEnded);
-  renderer.xr.setReferenceSpaceType("local-floor");
-
-  // Set high-res framebuffer — without this, everything looks pixelated
-  const gl = renderer.getContext();
-  const glLayer = new XRWebGLLayer(session, gl, {
-    framebufferScaleFactor: XRWebGLLayer.getNativeFramebufferScaleFactor(session),
-    antialias: true,
-  });
-  session.updateRenderState({ baseLayer: glLayer });
-
-  renderer.xr.setSession(session);
-};
+// 1.0 = the device's recommended resolution (Three.js default)
+renderer.xr.setFramebufferScaleFactor(1.0);   // raise toward native only if GPU allows
+renderer.xr.setFoveation(1.0);                // 0 = none, 1 = max (Three.js default); lower it if edges look blurry
+renderer.xr.setReferenceSpaceType("local-floor");
+await renderer.xr.setSession(session);
 ```
-Without this, Quest renders at a fraction of native resolution. This single change eliminates most "it looks blurry/pixelated" complaints.
+
+- **Anti-aliasing:** the XR layer copies `antialias` from the WebGL context attributes. Create the renderer with `antialias: true` or VR has jagged edges. MSAA is cheap on Quest's tiled GPU.
+- **Blurry image:** check foveation first, then scale factor. A scale factor above 1.0 costs GPU time fast.
 
 ### Adding Passthrough Later (If Needed)
 Passthrough requires `immersive-ar`, not `immersive-vr`. There is no `'passthrough'` optional feature — that string is not part of the WebXR spec.
 
-To enable passthrough:
 ```typescript
 // Request an AR session — the device composites your render over the camera feed
 const session = await xr.requestSession("immersive-ar", {
-  optionalFeatures: ['local-floor', 'hand-tracking'],
+  optionalFeatures: ['local-floor', 'hand-tracking', 'hit-test'],
 });
 // session.environmentBlendMode will be "alpha-blend" on Quest
 ```
@@ -179,7 +178,9 @@ if (renderer.xr.isPresenting) {
 }
 ```
 
-**Consequence:** Any screen-space effects (bloom, distortion, tone mapping, chromatic aberration) are completely invisible in VR.
+**Consequence:** Effects done by the composer (bloom, distortion, chromatic aberration, a `ToneMappingEffect`) are invisible in VR. Three.js's own `EffectComposer` from `three/addons` has the same limit.
+
+**Tone mapping and color space still work** if set on the renderer: `renderer.toneMapping` and `renderer.outputColorSpace` apply when rendering to the XR framebuffer. Move tone mapping out of the composer and onto the renderer so desktop and VR match.
 
 ### VR-Compatible Alternatives
 Replace screen-space postprocessing with 3D scene objects:
@@ -188,6 +189,7 @@ Replace screen-space postprocessing with 3D scene objects:
 |----------------|----------------|
 | Bloom | Emissive materials, MeshBasicMaterial with bright colors, additive blending |
 | Screen distortion | Expanding shockwave ring meshes (RingGeometry + DoubleSide + fade) |
+| Tone mapping | `renderer.toneMapping` (works in XR) |
 | Color grading | Adjust material colors directly |
 | Glow | Larger, brighter MeshBasicMaterial spheres with transparency |
 
@@ -297,7 +299,7 @@ if (Math.abs(ry) > DEAD_ZONE) {
 **Do not use `cameraRig.rotateX()` for vertical look.** The XR headset controls camera orientation via head tracking. Rotating the rig on X conflicts with the headset's own pitch — the rotation is applied but immediately composed with the headset pose, creating disorienting or invisible results.
 
 - **Yaw (rotateY) works** because it rotates the rig as a whole in world space — consistent with the user turning in place.
-- **Pitch (rotateX) fails** because the headset already handles vertical look via physical head movement.
+- **Pitch (rotateX) fails** because the headset already handles vertical look via physical head movement. Tilting the world against the inner ear is also a fast route to motion sickness.
 - **Use vertical fly** (position.y) instead — the user moves up/down and uses their head to look around.
 
 ### Teleport
@@ -322,11 +324,15 @@ class VRPanel {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
 
-  // Position in front of camera
+  // Position in front of camera. The camera is a rig child, so its
+  // .position/.quaternion are rig-local: use world-space values.
   positionInFront(camera: THREE.Camera, distance: number) {
-    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-    this.mesh.position.copy(camera.position).addScaledVector(forward, distance);
-    this.mesh.lookAt(camera.position);
+    const camPos = camera.getWorldPosition(new THREE.Vector3());
+    const camQuat = camera.getWorldQuaternion(new THREE.Quaternion());
+    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camQuat);
+    forward.y = 0; forward.normalize();           // keep the panel upright
+    this.mesh.position.copy(camPos).addScaledVector(forward, distance);
+    this.mesh.lookAt(camPos);
   }
 }
 ```
@@ -347,8 +353,12 @@ class VRPanel {
 
 ## Testing & Debugging
 
-### You Cannot Test VR Without a Headset
-This is non-negotiable. Desktop browser testing tells you nothing about:
+### Emulators Cover Logic, Not Feel
+Use an emulator for session start, input wiring and state logic without a headset:
+- **Immersive Web Emulator** (Meta, Chrome extension) — fakes a Quest headset and controllers in desktop Chrome.
+- **IWER** (`iwer` on npm) — the same emulation as a library; good for automated tests (Playwright).
+
+An emulator tells you nothing about:
 - Stereo rendering correctness
 - Controller/hand interaction feel
 - Performance at VR frame rates (72-120 fps)
@@ -361,6 +371,13 @@ This is non-negotiable. Desktop browser testing tells you nothing about:
 3. Open `chrome://inspect/#devices` in desktop Chrome
 4. Your Quest browser tabs appear — click **inspect** for full DevTools
 5. **Wireless option:** `adb tcpip 5555` then `adb connect <quest-ip>:5555`
+
+### Local Dev Server on the Quest
+WebXR needs a secure context, so `http://<lan-ip>:5173` will not start a session. Forward the port over adb and use localhost:
+```bash
+adb reverse tcp:5173 tcp:5173   # then open http://localhost:5173 in Quest Browser
+```
+The alternative is HTTPS on the dev server (e.g. `@vitejs/plugin-basic-ssl`) and accepting the certificate in the headset.
 
 **Note:** The Developer menu location changes across Quest firmware versions. Try:
 - Settings > System > Developer
@@ -377,7 +394,7 @@ If no Developer option exists, you need to register at developer.meta.com first 
 
 ### Iteration Loop
 1. Make change
-2. Deploy (or use local network URL)
+2. Deploy, or use `adb reverse` + localhost
 3. Hard-refresh in Quest Browser
 4. Test specific feature
 5. Check console via remote debugging
@@ -409,17 +426,241 @@ Large skybox spheres may be culled by the VR camera's frustum. Always set `frust
 ### 7. Not Disposing Geometries/Materials on Mode Switch
 If you swap geometries (e.g., large sphere ↔ small sphere), always `.dispose()` the old one to prevent GPU memory leaks.
 
-### 8. Default Framebuffer Resolution Is Low
-Without explicitly creating an `XRWebGLLayer` with `getNativeFramebufferScaleFactor()`, the Quest renders at a fraction of native resolution. Everything looks pixelated. Always set native scale factor.
+### 8. Hand-Made XRWebGLLayer Gets Replaced
+`renderer.xr.setSession()` creates its own base layer. Set `renderer.xr.setFramebufferScaleFactor()` and `setFoveation()` before `setSession()`, and create the renderer with `antialias: true`.
 
 ### 9. Post-Processing Effects Invisible in VR
-The `postprocessing` library doesn't support WebXR. Bloom, distortion, and tone mapping are skipped when `renderer.xr.isPresenting`. Use 3D scene objects instead.
+The `postprocessing` library doesn't support WebXR. Composer effects are skipped when `renderer.xr.isPresenting`. Use 3D scene objects instead, and set tone mapping on the renderer.
 
 ### 10. Teleport/Reticle Misaligned with Controller Ray
 If the teleport target or reticle is a child of `cameraRig`, world-space hit points must be converted to local space via `cameraRig.worldToLocal()`. Otherwise the marker is offset by the rig's position.
 
 ### 11. Right Stick Pitch Rotation Doesn't Work
 `cameraRig.rotateX()` conflicts with headset tracking. Use vertical position movement (fly up/down) instead. Only yaw (`rotateY`) works reliably on the rig.
+
+### 12. Using requestAnimationFrame
+The headset gets no frames. Use `renderer.setAnimationLoop()` (R3F does this for you).
+
+### 13. Testing Over a Plain-HTTP LAN URL
+WebXR needs HTTPS or localhost. Use `adb reverse` or an HTTPS dev server.
+
+---
+
+## React Three Fiber + @react-three/xr
+
+This section covers the R3F ecosystem specifically. The patterns above apply to vanilla Three.js — this section covers the React layer on top.
+
+### XR Store Setup
+```typescript
+import { createXRStore, XR, useXR } from "@react-three/xr";
+
+const xrStore = createXRStore({
+  hand: true,
+  controller: { teleportPointer: true }, // teleport is OFF by default
+  frameBufferScaling: 0.75, // Reduce VR render resolution if GPU-constrained
+});
+```
+
+### Detecting VR vs Desktop
+Use `useXR` to conditionally render VR-only components. **Never** render VR overlays, chase cameras, or fade effects on desktop — they will interfere with OrbitControls and cause visual bugs.
+
+```typescript
+function VRScene() {
+  const xrMode = useXR((s) => s.mode);
+  const isInVR = xrMode !== null; // null = desktop, "immersive-vr" = VR
+
+  return (
+    <>
+      {/* Always render */}
+      <CameraRig ref={cameraRigRef} />
+      <Track />
+      <Cars />
+
+      {/* VR-only components */}
+      {isInVR && (
+        <>
+          <FollowCamController />
+          <VRFadeOverlay />
+          <ComfortVignette />
+          <VRViewModePanel />
+        </>
+      )}
+
+      {/* Desktop-only */}
+      {!isInVR && <OrbitControls />}
+    </>
+  );
+}
+```
+
+### Controller Interaction — Use the Built-in System
+@react-three/xr provides native controller ray rendering and pointer events. **Do NOT build custom ray rendering** by creating standalone `<Line>` objects — they won't be attached to the controller's 3D object and will sit at origin.
+
+Instead, rely on the built-in pointer system:
+- `controller: true` in the XR store enables controller models with rays
+- Standard R3F `onClick`, `onPointerOver`, `onPointerOut` events work on meshes
+- The XR system handles raycasting from controllers automatically
+
+```typescript
+// WRONG — custom ray rendering (broken, rays stuck at origin)
+function ControllerRay({ controller }) {
+  const rayRef = useRef();
+  // This <group> is NOT attached to the controller object
+  return <group><line ref={rayRef} /></group>;
+}
+
+// CORRECT — use built-in pointer events on meshes
+<mesh onClick={(e) => { e.stopPropagation(); selectCar(driverNumber); }}>
+  <boxGeometry args={[0.01, 0.01, 0.01]} />
+  <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+</mesh>
+```
+
+### Invisible Hitboxes
+Neither Three.js's `Raycaster` nor the @react-three/xr pointer system checks `visible` — a `visible={false}` mesh still receives pointer events. That makes it a good invisible hitbox. To stop a mesh from being hit, use `raycast={() => null}` or the `pointerEvents="none"` prop, not `visible`.
+
+```typescript
+// Clickable, not rendered
+<mesh visible={false} onClick={handleClick}>
+  <boxGeometry />
+</mesh>
+
+// Rendered, not clickable (e.g. a decal over a button)
+<mesh pointerEvents="none">...</mesh>
+```
+
+### React Reconciliation is Expensive in VR
+React state updates trigger component re-renders. In VR at 72-90fps, frequent React re-renders are devastating to performance. The React reconciliation cycle (diffing virtual DOM, updating Three.js scene graph) runs on the main thread and competes with the XR frame loop.
+
+**Pattern: Throttle React state updates, use `useFrame` for smooth motion.**
+
+```typescript
+// In the parent page (outside Three.js):
+// Throttle state updates to ~15fps instead of every requestAnimationFrame
+const RENDER_INTERVAL = 66; // ms
+if (time - lastRenderTime >= RENDER_INTERVAL) {
+  lastRenderTime = time;
+  setPositions(interpolateAll(buffers, currentTime)); // Triggers React re-render
+}
+
+// In the Three.js component (inside Canvas):
+// useFrame runs at full VR frame rate WITHOUT React re-renders
+function Car({ targetPosition }) {
+  const ref = useRef();
+  useFrame(() => {
+    ref.current.position.lerp(targetPosition, 0.3); // Smooth at 72fps+
+  });
+  return <group ref={ref}>...</group>;
+}
+```
+
+**Rule of thumb:** Props update at 10-15fps via React. Visual smoothness comes from `useFrame` lerping between prop updates at full frame rate.
+
+### XROrigin and Locomotion
+@react-three/xr provides `XROrigin` (the camera rig) and `useXRControllerLocomotion`:
+
+```typescript
+import { XROrigin, useXRControllerLocomotion } from "@react-three/xr";
+
+function CameraRig({ ref }) {
+  const internalRef = useRef();
+  useImperativeHandle(ref, () => internalRef.current);
+
+  useXRControllerLocomotion(
+    internalRef,
+    { speed: 5 },                              // Movement
+    { type: "snap", degrees: 45, deadZone: 0.5 }, // Rotation
+    "left",                                     // Which hand for movement
+  );
+
+  return <XROrigin ref={internalRef} position={[0, 0, 0]} />;
+}
+```
+
+To disable locomotion conditionally (e.g., in chase camera mode), set speed to 0:
+```typescript
+const speed = vrViewMode === "tabletop" ? 5 : 0;
+```
+
+### Teleport System
+@react-three/xr provides `TeleportTarget`. **It does nothing unless the teleport pointer is enabled** in the store: `controller: { teleportPointer: true }` (default `false`).
+```typescript
+import { TeleportTarget } from "@react-three/xr";
+
+<TeleportTarget onTeleport={(point) => {
+  originRef.current.position.set(point.x, 0, point.z);
+}}>
+  <mesh rotation={[-Math.PI / 2, 0, 0]}>
+    <planeGeometry args={[100, 100]} />
+    <meshBasicMaterial visible={false} />
+  </mesh>
+</TeleportTarget>
+```
+
+---
+
+## VR Performance Budget (Quest 3)
+
+### WebGL Context Loss
+If the GPU runs out of resources, the WebGL context is lost — the screen goes black and the XR session breaks. This is the #1 VR failure mode. Prevention:
+
+#### Canvas Configuration
+```typescript
+<Canvas
+  dpr={1}  // Force device pixel ratio to 1 (no supersampling)
+  gl={{
+    antialias: true,            // XR layer copies this; false = jagged edges in VR
+    powerPreference: "high-performance",
+  }}
+>
+```
+
+#### XR Store Configuration
+```typescript
+const xrStore = createXRStore({
+  frameBufferScaling: 0.75, // Render at 75% VR resolution if needed
+  foveation: 1,             // Max fixed foveation: cheapest edges
+});
+```
+Reach for resolution and foveation before turning off anti-aliasing.
+
+### Material Budget
+**MeshStandardMaterial is expensive.** It runs per-pixel lighting with PBR shading — multiple texture lookups, normal mapping, roughness/metalness calculations, per light. In VR (2x render for stereo), this cost doubles.
+
+| Material | Cost | When to Use |
+|----------|------|-------------|
+| MeshBasicMaterial | 1x | Default for VR — flat color, no lighting calc |
+| MeshStandardMaterial | 5-10x | Desktop only, or sparingly on hero objects |
+| ShaderMaterial | varies | Custom shaders — profile carefully |
+
+**Rule:** Use `MeshBasicMaterial` everywhere in VR unless you have specific lighting needs. Remove directional/point lights when using only basic materials (they add GPU cost even if unused by basic materials, because other standard materials in the scene still process them).
+
+### Draw Call Budget
+A conservative budget for Quest 3 Browser is ~100-150 draw calls at 72fps (our measurement; profile your own scene). Each unique material + geometry combination = 1 draw call. In VR, each draw call renders twice (once per eye).
+
+| Scene Element | Draw Calls | Notes |
+|--------------|-----------|-------|
+| 20 cars (individual GLB clones) | 20-40 | Each clone = separate draw call |
+| Track (4 extruded geometries) | 4 | Track, kerbs L/R, runoff |
+| DRS zones | 2-3 | One per zone |
+| Canvas-texture VR panels | 5-6 | Telemetry, classification, minimap, etc. |
+| Lights | 0 | But they add fragment shader cost |
+| **Total** | **~35-55** | Safe for Quest 3 |
+
+If you exceed ~100 draw calls, consider:
+- **InstancedMesh** for repeated objects (e.g., 20 identical car models)
+- Merging geometries with `BufferGeometryUtils.mergeGeometries()` (renamed from `mergeBufferGeometries` in r151)
+- Reducing VR panel count (show one at a time)
+
+### Geometry Budget
+- Track extrusion: **500 steps max** (1000 is overkill and doubles vertex count)
+- Remove wireframe overlays (doubles draw calls for zero VR benefit)
+- Remove normal maps, roughness maps when using MeshBasicMaterial
+
+### Texture Budget
+- Canvas textures for VR panels: **320x200 or smaller** — they don't need to be high-res
+- Throttle canvas redraws to 5Hz (every 200ms), not every frame
+- Dispose textures when panels are hidden
 
 ---
 
@@ -455,7 +696,7 @@ Scenes should:
 ### Passthrough as a Future Feature
 If you need passthrough later, implement it as:
 1. A separate "Enter AR" button (distinct from "Enter VR")
-2. Using `immersive-ar` with a complete alpha management strategy tested on-device
-3. Every material and shader must output correct alpha values (alpha=0 → passthrough, alpha=1 → opaque render)
+2. Using `immersive-vr` + `passthrough` optional feature + XR composition layers
+3. OR using `immersive-ar` with a complete alpha management strategy tested on-device
 
-There is no way to enable passthrough in an `immersive-vr` session. Never bolt passthrough onto a working VR app without dedicated on-device testing.
+Never bolt passthrough onto a working VR app without dedicated testing.
